@@ -1,0 +1,43 @@
+name: SCOTUS Sync
+
+on:
+  schedule:
+    # Hourly, year-round. GitHub cron is UTC; opinion drops are 10 AM ET so this
+    # easily catches them within the hour regardless of DST.
+    - cron: "15 * * * *"
+  workflow_dispatch:  # manual trigger button in the Actions tab
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # needed to commit state.json back
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install deps
+        run: pip install -r requirements.txt
+
+      - name: Run sync
+        env:
+          COURTLISTENER_TOKEN: ${{ secrets.COURTLISTENER_TOKEN }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+        run: python scotus_sync.py
+
+      - name: Commit state changes
+        run: |
+          if [[ -n "$(git status --porcelain state.json)" ]]; then
+            git config user.name "scotus-sync-bot"
+            git config user.email "scotus-sync-bot@users.noreply.github.com"
+            git add state.json
+            git commit -m "Update state [skip ci]"
+            git push
+          fi
