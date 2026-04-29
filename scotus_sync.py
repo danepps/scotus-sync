@@ -103,6 +103,22 @@ def cl_session(token):
             "User-Agent": USER_AGENT,
         }
     )
+    # Retry on transient failures: connection errors, read timeouts, 5xx,
+    # and 429 rate-limit responses. backoff_factor=2 means waits of
+    # 2s, 4s, 8s between retries.
+    retry = requests.adapters.Retry(
+        total=5,
+        connect=5,
+        read=5,
+        status=5,
+        backoff_factor=2,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+        raise_on_status=False,
+    )
+    adapter = requests.adapters.HTTPAdapter(max_retries=retry)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
     return s
 
 
@@ -131,7 +147,7 @@ def fetch_new_clusters(session, last_seen_modified):
     if last_seen_modified:
         params["date_modified__gt"] = last_seen_modified
     while url:
-        r = session.get(url, params=params if "?" not in url else None, timeout=30)
+        r = session.get(url, params=params if "?" not in url else None, timeout=120)
         r.raise_for_status()
         data = r.json()
         for cluster in data["results"]:
@@ -154,7 +170,7 @@ def _expand_sub_opinions(session, sub_opinion_urls):
         if not isinstance(url, str) or not url.startswith("http"):
             continue
         try:
-            r = session.get(url, timeout=30)
+            r = session.get(url, timeout=60)
             r.raise_for_status()
             expanded.append(r.json())
         except requests.RequestException as e:
