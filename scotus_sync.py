@@ -85,7 +85,7 @@ CORPORATE_SUFFIXES = re.compile(
 def load_state():
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text())
-    return {"last_seen_cluster_id": 0}
+    return {}
 
 
 def save_state(state):
@@ -106,18 +106,25 @@ def cl_session(token):
     return s
 
 
-def fetch_new_clusters(session, last_seen_id):
+def fetch_new_clusters(session, last_seen_modified):
     """
-    Yield SCOTUS opinion clusters with id > last_seen_id, oldest first.
-    A cluster is one case with all its writings; we want one PDF per cluster.
+    Yield SCOTUS opinion clusters modified since last_seen_modified.
+
+    v4 supports deep pagination only when ordered by id, date_modified, or
+    date_created. We use date_modified so we pick up any cluster that has
+    been updated (e.g. backfilled author info) since last run, with id as
+    tie-breaker for stable ordering.
+
+    The court filter on the clusters endpoint goes through the docket:
+    docket__court=scotus.
     """
     url = f"{CL_BASE}/clusters/"
     params = {
-        "court": SCOTUS_COURT_ID,
-        "id__gt": last_seen_id,
-        "order_by": "id",  # ascending; ensures monotonic state advancement
-        "page_size": 50,
+        "docket__court": SCOTUS_COURT_ID,
+        "order_by": "date_modified,id",
     }
+    if last_seen_modified:
+        params["date_modified__gt"] = last_seen_modified
     while url:
         r = session.get(url, params=params if "?" not in url else None, timeout=30)
         r.raise_for_status()
@@ -334,8 +341,9 @@ def main():
         sys.exit(1)
 
     state = load_state()
-    last_id = state["last_seen_cluster_id"]
-    print(f"Last seen cluster id: {last_id}")
+    # New-style state uses ISO date_modified; old-style had cluster id.
+    last_modified = state.get("last_seen_date_modified")
+    print(f"Last seen date_modified: {last_modified or '(none, full backfill)'}")
 
     cl = cl_session(token)
     dbx = dropbox_client()
@@ -347,11 +355,12 @@ def main():
         print(f"Dropbox auth failed: {e}", file=sys.stderr)
         sys.exit(1)
 
-    new_max = last_id
+    new_max_modified = last_modified
     count = {"merits": 0, "orders": 0, "review": 0, "skip": 0, "error": 0}
 
-    for cluster in fetch_new_clusters(cl, last_id):
+    for cluster in fetch_new_clusters(cl, last_modified):
         cid = cluster["id"]
+        modified = cluster.get("date_modified")
         case = cluster.get("case_name", "?")
         bucket = classify(cluster)
         print(f"[{cid}] {case} -> {bucket}")
@@ -375,13 +384,16 @@ def main():
             # Don't advance state past a failed item -- retry next run.
             break
 
-        new_max = max(new_max, cid)
+        if modified and (new_max_modified is None or modified > new_max_modified):
+            new_max_modified = modified
 
-    if new_max > last_id:
-        state["last_seen_cluster_id"] = new_max
+    if new_max_modified and new_max_modified != last_modified:
+        state["last_seen_date_modified"] = new_max_modified
         state["last_run"] = datetime.utcnow().isoformat() + "Z"
+        # Drop the old field if present.
+        state.pop("last_seen_cluster_id", None)
         save_state(state)
-        print(f"Advanced state to {new_max}")
+        print(f"Advanced state to {new_max_modified}")
 
     print(f"Summary: {count}")
 
