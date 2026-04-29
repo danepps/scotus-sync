@@ -248,7 +248,7 @@ def _has_any_pdf(cluster):
 def build_filename(cluster):
     case_name = cluster.get("case_name") or cluster.get("case_name_short") or "Unknown"
     date_filed = cluster.get("date_filed", "")  # YYYY-MM-DD
-    author = _lead_author_abbrev(cluster)
+    author = _lead_author_abbrev(cluster, debug_label=case_name)
 
     suffix = f" [{date_filed} {author}].pdf"
     max_name_len = FILENAME_CAP - len(suffix)
@@ -257,17 +257,69 @@ def build_filename(cluster):
     return _sanitize(short_name + suffix)
 
 
-def _lead_author_abbrev(cluster):
-    """Find the lead opinion's author and return its abbreviation, or 'PC'."""
-    for sub in cluster.get("sub_opinions", []):
-        if sub.get("type") in LEAD_OPINION_TYPES:
-            author_str = sub.get("author_str") or ""
-            for last_name, abbrev in JUSTICE_ABBREV.items():
-                if last_name in author_str:
-                    return abbrev
-            # Lead opinion exists but unsigned -> per curiam.
-            if not author_str.strip():
-                return "PC"
+def _lead_author_abbrev(cluster, debug_label=""):
+    """
+    Find the lead opinion's author and return its abbreviation.
+
+    Strategy:
+    1. Find the most-likely-lead sub_opinion: prefer LEAD_OPINION_TYPES, fall
+       back to whichever sub_opinion has the lowest type prefix number (CL
+       documents that lower numbers = higher priority), fall back to the
+       first sub_opinion.
+    2. Check several possible author fields on that opinion.
+    3. Match against known justice last names.
+    4. If everything fails, return 'PC' and emit a diagnostic so we can fix
+       the matching with real data.
+    """
+    subs = [s for s in cluster.get("sub_opinions", []) if isinstance(s, dict)]
+    if not subs:
+        return "PC"
+
+    # Pick the lead opinion. CL's `type` values are prefixed with priority
+    # numbers (010combined, 015unanimous, 020lead, 025plurality...). Lower
+    # number = higher priority. Sort by type prefix; first one wins.
+    def _type_priority(s):
+        t = s.get("type") or "999unknown"
+        # Extract leading digits, default to 999 if absent.
+        m = re.match(r"(\d+)", t)
+        return int(m.group(1)) if m else 999
+
+    # Prefer explicit lead-types if any are present; otherwise sort by priority.
+    lead_candidates = [s for s in subs if s.get("type") in LEAD_OPINION_TYPES]
+    if not lead_candidates:
+        lead_candidates = sorted(subs, key=_type_priority)
+    lead = lead_candidates[0]
+
+    # Try multiple author fields. CL has been known to use any of these.
+    author_candidates = [
+        lead.get("author_str"),
+        lead.get("author"),  # sometimes a URL, sometimes a string
+        lead.get("joined_by_str"),  # last resort
+    ]
+    author_text = ""
+    for c in author_candidates:
+        if isinstance(c, str) and c.strip():
+            author_text = c
+            break
+
+    # Try to match a justice last name.
+    for last_name, abbrev in JUSTICE_ABBREV.items():
+        if last_name.lower() in author_text.lower():
+            return abbrev
+
+    # Genuinely empty author -> per curiam (correct).
+    if not author_text:
+        return "PC"
+
+    # Author text exists but didn't match any known justice. Emit diagnostic
+    # so we can see what CL actually returned and fix the matching.
+    print(
+        f"  [author-debug] {debug_label} type={lead.get('type')!r} "
+        f"author_str={lead.get('author_str')!r} "
+        f"author={lead.get('author')!r} "
+        f"joined_by_str={lead.get('joined_by_str')!r}",
+        file=sys.stderr,
+    )
     return "PC"
 
 
