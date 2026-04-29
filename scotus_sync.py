@@ -245,10 +245,15 @@ def _has_any_pdf(cluster):
 # ---- Filename construction ------------------------------------------------
 
 
-def build_filename(cluster):
+def build_filename(cluster, session=None, author_cache=None):
     case_name = cluster.get("case_name") or cluster.get("case_name_short") or "Unknown"
     date_filed = cluster.get("date_filed", "")  # YYYY-MM-DD
-    author = _lead_author_abbrev(cluster, debug_label=case_name)
+    author = _lead_author_abbrev(
+        cluster,
+        debug_label=case_name,
+        session=session,
+        author_cache=author_cache,
+    )
 
     suffix = f" [{date_filed} {author}].pdf"
     max_name_len = FILENAME_CAP - len(suffix)
@@ -257,70 +262,86 @@ def build_filename(cluster):
     return _sanitize(short_name + suffix)
 
 
-def _lead_author_abbrev(cluster, debug_label=""):
+def _lead_author_abbrev(cluster, debug_label="", session=None, author_cache=None):
     """
     Find the lead opinion's author and return its abbreviation.
 
     Strategy:
     1. Find the most-likely-lead sub_opinion: prefer LEAD_OPINION_TYPES, fall
-       back to whichever sub_opinion has the lowest type prefix number (CL
-       documents that lower numbers = higher priority), fall back to the
-       first sub_opinion.
-    2. Check several possible author fields on that opinion.
-    3. Match against known justice last names.
-    4. If everything fails, return 'PC' and emit a diagnostic so we can fix
-       the matching with real data.
+       back to whichever sub_opinion has the lowest type prefix number.
+    2. Try author_str (free text) first.
+    3. If that's empty and `author` is a People API URL, fetch it (cached).
+    4. Match the resulting name against known justice last names.
+    5. Return 'PC' only if no author info exists at all.
     """
     subs = [s for s in cluster.get("sub_opinions", []) if isinstance(s, dict)]
     if not subs:
         return "PC"
 
-    # Pick the lead opinion. CL's `type` values are prefixed with priority
-    # numbers (010combined, 015unanimous, 020lead, 025plurality...). Lower
-    # number = higher priority. Sort by type prefix; first one wins.
     def _type_priority(s):
         t = s.get("type") or "999unknown"
-        # Extract leading digits, default to 999 if absent.
         m = re.match(r"(\d+)", t)
         return int(m.group(1)) if m else 999
 
-    # Prefer explicit lead-types if any are present; otherwise sort by priority.
     lead_candidates = [s for s in subs if s.get("type") in LEAD_OPINION_TYPES]
     if not lead_candidates:
         lead_candidates = sorted(subs, key=_type_priority)
     lead = lead_candidates[0]
 
-    # Try multiple author fields. CL has been known to use any of these.
-    author_candidates = [
-        lead.get("author_str"),
-        lead.get("author"),  # sometimes a URL, sometimes a string
-        lead.get("joined_by_str"),  # last resort
-    ]
+    # First try the free-text fields.
     author_text = ""
-    for c in author_candidates:
+    for c in (lead.get("author_str"), lead.get("joined_by_str")):
         if isinstance(c, str) and c.strip():
             author_text = c
             break
+
+    # If those are empty, dereference the structured author URL.
+    author_field = lead.get("author")
+    if not author_text and isinstance(author_field, str) and author_field.startswith("http"):
+        author_text = _fetch_person_name(session, author_field, author_cache) or ""
 
     # Try to match a justice last name.
     for last_name, abbrev in JUSTICE_ABBREV.items():
         if last_name.lower() in author_text.lower():
             return abbrev
 
-    # Genuinely empty author -> per curiam (correct).
     if not author_text:
         return "PC"
 
-    # Author text exists but didn't match any known justice. Emit diagnostic
-    # so we can see what CL actually returned and fix the matching.
+    # Author exists but didn't match any current justice (e.g., retired
+    # justice's older opinion, or naming variant we don't handle).
     print(
         f"  [author-debug] {debug_label} type={lead.get('type')!r} "
-        f"author_str={lead.get('author_str')!r} "
-        f"author={lead.get('author')!r} "
-        f"joined_by_str={lead.get('joined_by_str')!r}",
+        f"resolved_author={author_text!r}",
         file=sys.stderr,
     )
     return "PC"
+
+
+def _fetch_person_name(session, person_url, cache):
+    """Fetch a People API record and return a name string. Cached by URL."""
+    if session is None:
+        return None
+    if cache is None:
+        cache = {}
+    if person_url in cache:
+        return cache[person_url]
+    try:
+        r = session.get(person_url, timeout=30)
+        r.raise_for_status()
+        data = r.json()
+        # The People endpoint returns name_first, name_middle, name_last,
+        # name_suffix. We just need name_last for our matching.
+        name = (data.get("name_last") or "").strip()
+        if not name:
+            # Fall back to the full name string CL sometimes uses.
+            name = (data.get("name_full") or "").strip()
+        cache[person_url] = name
+        return name
+    except requests.RequestException as e:
+        print(f"  warning: failed to fetch person {person_url}: {e}", file=sys.stderr)
+        cache[person_url] = ""
+        return ""
 
 
 def abbreviate_case_name(name, max_len):
@@ -454,6 +475,7 @@ def main():
 
     new_max_modified = last_modified
     count = {"merits": 0, "orders": 0, "review": 0, "skip": 0, "error": 0}
+    author_cache = {}  # Caches People API lookups across all clusters in this run.
 
     for cluster in fetch_new_clusters(cl, last_modified):
         cid = cluster["id"]
@@ -477,7 +499,7 @@ def main():
                 count["skip"] += 1
             else:
                 pdf = download_pdf(cl, cluster)
-                fname = build_filename(cluster)
+                fname = build_filename(cluster, session=cl, author_cache=author_cache)
                 folder = {
                     "merits": "Merits",
                     "orders": "Orders",
