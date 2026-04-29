@@ -14,7 +14,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import dropbox
@@ -125,7 +125,7 @@ def cl_session(token):
 def fetch_new_clusters(session, last_seen_modified):
     """
     Yield SCOTUS opinion clusters modified since last_seen_modified, with
-    sub_opinions expanded inline.
+    sub_opinions and the docket expanded inline.
 
     v4 supports deep pagination only when ordered by id, date_modified, or
     date_created. We use date_modified so we pick up any cluster that has
@@ -135,9 +135,8 @@ def fetch_new_clusters(session, last_seen_modified):
     The court filter on the clusters endpoint goes through the docket:
     docket__court=scotus.
 
-    Clusters return sub_opinions as a list of URL strings; we fetch each
-    URL to get the full opinion object (type, author_str, download_url,
-    etc.) that classify() and downstream functions need.
+    Clusters return sub_opinions and docket as URL strings; we fetch each
+    so that classify() and downstream functions have full objects.
     """
     url = f"{CL_BASE}/clusters/"
     params = {
@@ -154,6 +153,7 @@ def fetch_new_clusters(session, last_seen_modified):
             cluster["sub_opinions"] = _expand_sub_opinions(
                 session, cluster.get("sub_opinions", [])
             )
+            cluster["_docket"] = _fetch_docket(session, cluster.get("docket"))
             yield cluster
         url = data.get("next")
         params = None  # `next` URL already has all params baked in
@@ -163,7 +163,6 @@ def _expand_sub_opinions(session, sub_opinion_urls):
     """Fetch each sub_opinion URL and return the list of full opinion objects."""
     expanded = []
     for url in sub_opinion_urls:
-        # Defensive: skip anything that already looks like an object.
         if isinstance(url, dict):
             expanded.append(url)
             continue
@@ -179,6 +178,19 @@ def _expand_sub_opinions(session, sub_opinion_urls):
     return expanded
 
 
+def _fetch_docket(session, docket_url):
+    """Fetch the docket object for a cluster, returning {} on failure."""
+    if not isinstance(docket_url, str) or not docket_url.startswith("http"):
+        return {}
+    try:
+        r = session.get(docket_url, timeout=60)
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        print(f"  warning: failed to fetch docket {docket_url}: {e}", file=sys.stderr)
+        return {}
+
+
 # ---- Routing --------------------------------------------------------------
 
 
@@ -186,59 +198,48 @@ def classify(cluster):
     """
     Return one of: 'merits', 'orders', 'review', 'skip'.
 
-    Heuristics:
-    - 'merits': cluster is linked to oral argument (has docket with argument date),
-      OR precedential_status == 'Published' AND opinion is signed/per curiam in
-      argued posture.
-    - 'orders': statement re denial / in-chambers / shadow docket per curiam.
-    - 'review': ambiguous, route to Review/ for manual triage.
-    - 'skip': bare orders with no PDF content.
+    Procedural-posture-based routing (Option A):
+    - 'merits' = case had oral argument before the Court.
+    - 'orders' = no oral argument; came off the orders list (statements re:
+      denial, shadow docket per curiams, in-chambers opinions).
+    - 'review' = no docket data, can't tell.
+    - 'skip' = no downloadable PDF anywhere.
+
+    Oral-argument detection: SCOTUS dockets that were argued have either
+    a non-null `date_argued` or non-empty `audio_files`/`audio` linkage.
+    Orders-list clusters have neither.
     """
-    # No download URL on the cluster means there's no PDF -- skip bare orders.
-    if not cluster.get("filepath_pdf_harvard") and not cluster.get(
-        "source_url_pdf"
-    ) and not _has_downloadable_sub_opinion(cluster):
+    # No PDF anywhere -- skip bare orders.
+    if not _has_any_pdf(cluster):
         return "skip"
 
-    nature = (cluster.get("nature_of_suit") or "").lower()
-    precedential = (cluster.get("precedential_status") or "").lower()
-    opinion_types = {sub.get("type") for sub in cluster.get("sub_opinions", [])}
+    docket = cluster.get("_docket") or {}
 
-    # In-chambers opinions are tagged distinctively.
+    # In-chambers opinions explicitly tagged.
+    nature = (cluster.get("nature_of_suit") or "").lower()
     if "in-chambers" in nature or "in chambers" in nature:
         return "orders"
 
-    # Statements respecting denial / dissents from denial of cert show up as
-    # opinions attached to clusters with no merits judgment. CL marks these as
-    # 'Unpublished' or with specific opinion types.
-    if precedential in {"unpublished", "errata"} and any(
-        t in {"025plurality", "030concurrence", "035concurrenceinpart", "040dissent"}
-        for t in opinion_types
-    ):
-        # Statements re denial typically have only concurrences/dissents, no lead.
-        if not any(t in LEAD_OPINION_TYPES for t in opinion_types):
-            return "orders"
-
-    # Argued merits cases: published + has lead opinion.
-    if precedential == "published" and any(t in LEAD_OPINION_TYPES for t in opinion_types):
-        # Distinguish argued vs. shadow docket per curiam by checking for
-        # oral argument linkage. CL exposes this via the docket's `audio_files`
-        # or `oral_arg_date`. We need a follow-up fetch for full certainty,
-        # so default to merits and rely on Review/ for edge cases.
-        return "merits"
-
-    # Shadow docket per curiams: published per curiam without argument.
-    # CL's data isn't always clean enough to detect this from the cluster alone,
-    # so kick to Review when uncertain.
-    if precedential == "published" and "010combined" in opinion_types:
-        # Will need docket-level argument check; safer to flag for review.
+    # If we couldn't fetch the docket at all, route to review.
+    if not docket:
         return "review"
 
-    return "review"
+    # Argued cases have date_argued populated.
+    if docket.get("date_argued"):
+        return "merits"
+
+    # No oral argument -> orders list.
+    return "orders"
 
 
-def _has_downloadable_sub_opinion(cluster):
-    return any(sub.get("download_url") for sub in cluster.get("sub_opinions", []))
+def _has_any_pdf(cluster):
+    """True if any PDF source URL is available on the cluster or its sub-opinions."""
+    if cluster.get("filepath_pdf_harvard") or cluster.get("source_url_pdf"):
+        return True
+    for sub in cluster.get("sub_opinions", []):
+        if isinstance(sub, dict) and sub.get("download_url"):
+            return True
+    return False
 
 
 # ---- Filename construction ------------------------------------------------
@@ -407,7 +408,17 @@ def main():
         modified = cluster.get("date_modified")
         case = cluster.get("case_name", "?")
         bucket = classify(cluster)
-        print(f"[{cid}] {case} -> {bucket}")
+
+        # Debug: show what the classifier saw, so we can tune routing rules.
+        opinion_types = sorted(
+            {sub.get("type") for sub in cluster.get("sub_opinions", []) if sub}
+        )
+        print(
+            f"[{cid}] {case} -> {bucket} "
+            f"(precedential={cluster.get('precedential_status')!r}, "
+            f"nature={cluster.get('nature_of_suit')!r}, "
+            f"types={opinion_types})"
+        )
 
         try:
             if bucket == "skip":
@@ -422,18 +433,21 @@ def main():
                 }[bucket]
                 upload(dbx, pdf, folder, fname)
                 count[bucket] += 1
+        except AuthError:
+            # Dropbox auth gone bad mid-run -- bail; not recoverable.
+            raise
         except Exception as e:
+            # Per-item failure (404 from supremecourt.gov, transient network,
+            # malformed metadata, etc.). Log, advance state past it, keep going.
             print(f"  failed: {e}", file=sys.stderr)
             count["error"] += 1
-            # Don't advance state past a failed item -- retry next run.
-            break
 
         if modified and (new_max_modified is None or modified > new_max_modified):
             new_max_modified = modified
 
     if new_max_modified and new_max_modified != last_modified:
         state["last_seen_date_modified"] = new_max_modified
-        state["last_run"] = datetime.utcnow().isoformat() + "Z"
+        state["last_run"] = datetime.now(timezone.utc).isoformat()
         # Drop the old field if present.
         state.pop("last_seen_cluster_id", None)
         save_state(state)
