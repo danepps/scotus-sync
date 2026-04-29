@@ -108,7 +108,8 @@ def cl_session(token):
 
 def fetch_new_clusters(session, last_seen_modified):
     """
-    Yield SCOTUS opinion clusters modified since last_seen_modified.
+    Yield SCOTUS opinion clusters modified since last_seen_modified, with
+    sub_opinions expanded inline.
 
     v4 supports deep pagination only when ordered by id, date_modified, or
     date_created. We use date_modified so we pick up any cluster that has
@@ -117,6 +118,10 @@ def fetch_new_clusters(session, last_seen_modified):
 
     The court filter on the clusters endpoint goes through the docket:
     docket__court=scotus.
+
+    Clusters return sub_opinions as a list of URL strings; we fetch each
+    URL to get the full opinion object (type, author_str, download_url,
+    etc.) that classify() and downstream functions need.
     """
     url = f"{CL_BASE}/clusters/"
     params = {
@@ -130,9 +135,32 @@ def fetch_new_clusters(session, last_seen_modified):
         r.raise_for_status()
         data = r.json()
         for cluster in data["results"]:
+            cluster["sub_opinions"] = _expand_sub_opinions(
+                session, cluster.get("sub_opinions", [])
+            )
             yield cluster
         url = data.get("next")
         params = None  # `next` URL already has all params baked in
+
+
+def _expand_sub_opinions(session, sub_opinion_urls):
+    """Fetch each sub_opinion URL and return the list of full opinion objects."""
+    expanded = []
+    for url in sub_opinion_urls:
+        # Defensive: skip anything that already looks like an object.
+        if isinstance(url, dict):
+            expanded.append(url)
+            continue
+        if not isinstance(url, str) or not url.startswith("http"):
+            continue
+        try:
+            r = session.get(url, timeout=30)
+            r.raise_for_status()
+            expanded.append(r.json())
+        except requests.RequestException as e:
+            print(f"  warning: failed to fetch sub_opinion {url}: {e}", file=sys.stderr)
+            continue
+    return expanded
 
 
 # ---- Routing --------------------------------------------------------------
