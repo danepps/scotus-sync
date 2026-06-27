@@ -6,14 +6,20 @@ posture.
 
 ## Layout in Dropbox
 
-If you chose "App folder" when creating the Dropbox app, files land under
-`/Apps/<your-app-name>/`:
+Everything lands under `Divided Argument/SCOTUS Syncer/` in Dropbox:
 
 ```
-Merits/    argued cases (signed + per curiam)
-Orders/    orders-list opinions: statements re: denial, in-chambers, shadow docket
-Review/    ambiguous items for manual triage
+Divided Argument/
+  SCOTUS Syncer/
+    Merits/    argued cases (signed + per curiam)
+    Orders/    orders-list opinions: statements re: denial, in-chambers, shadow docket
+    Review/    ambiguous items for manual triage
 ```
+
+Note: this is a path at the root of your Dropbox, so the app must have
+**Full Dropbox** access (not the "App folder" scope). If your app is
+App-folder scoped, the upload will 403 — either re-create the app with
+full access, or point `DEST_ROOT` at a path inside `/Apps/<your-app-name>/`.
 
 Filenames follow `Case Name [YYYY-MM-DD AUTHOR].pdf`, capped at 80 chars,
 with rule-based abbreviation for long names. Authors use Dan's scheme:

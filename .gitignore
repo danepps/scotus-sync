@@ -1,0 +1,10 @@
+# Python virtual environment
+venv/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local env files (never commit secrets)
+.env
+*.env

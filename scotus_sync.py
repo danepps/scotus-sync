@@ -29,6 +29,11 @@ SCOTUS_COURT_ID = "scotus"
 STATE_FILE = Path("state.json")
 USER_AGENT = "scotus-sync (personal podcast prep tool)"
 
+# Top-level Dropbox folder everything lands in. The Merits/Orders/Review
+# split is nested inside it, e.g.
+# /Divided Argument/SCOTUS Syncer/Merits/<file>.pdf.
+DEST_ROOT = "Divided Argument/SCOTUS Syncer"
+
 FILENAME_CAP = 80  # total filename including [date AUTHOR].pdf
 
 # CourtListener `type` values for opinions we care about (lead writings).
@@ -505,7 +510,7 @@ def main():
                     "orders": "Orders",
                     "review": "Review",
                 }[bucket]
-                upload(dbx, pdf, folder, fname)
+                upload(dbx, pdf, f"{DEST_ROOT}/{folder}", fname)
                 count[bucket] += 1
         except AuthError:
             # Dropbox auth gone bad mid-run -- bail; not recoverable.
