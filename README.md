@@ -6,20 +6,20 @@ posture.
 
 ## Layout in Dropbox
 
-Everything lands under `Divided Argument/SCOTUS Syncer/` in Dropbox:
+The opinions are split into three folders at the root of whatever the app can
+see:
 
 ```
-Divided Argument/
-  SCOTUS Syncer/
-    Merits/    argued cases (signed + per curiam)
-    Orders/    orders-list opinions: statements re: denial, in-chambers, shadow docket
-    Review/    ambiguous items for manual triage
+Merits/    argued cases (signed + per curiam)
+Orders/    orders-list opinions: statements re: denial, in-chambers, shadow docket
+Review/    ambiguous items for manual triage
 ```
 
-Note: this is a path at the root of your Dropbox, so the app must have
-**Full Dropbox** access (not the "App folder" scope). If your app is
-App-folder scoped, the upload will 403 — either re-create the app with
-full access, or point `DEST_ROOT` at a path inside `/Apps/<your-app-name>/`.
+With the recommended **App folder** scope, that root is the app's own folder,
+so files land at `/Apps/<app-name>/Merits/…` etc. (the `<app-name>` folder is
+named after your Dropbox app, not set in code). To nest the split inside an
+extra subfolder, set `DEST_ROOT` in `scotus_sync.py` to a path like
+`"SCOTUS Syncer"`.
 
 Filenames follow `Case Name [YYYY-MM-DD AUTHOR].pdf`, capped at 80 chars,
 with rule-based abbreviation for long names. Authors use Dan's scheme:
