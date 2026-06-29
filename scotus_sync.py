@@ -29,10 +29,12 @@ SCOTUS_COURT_ID = "scotus"
 STATE_FILE = Path("state.json")
 USER_AGENT = "scotus-sync (personal podcast prep tool)"
 
-# Top-level Dropbox folder everything lands in. The Merits/Orders/Review
-# split is nested inside it, e.g.
-# /Divided Argument/SCOTUS Syncer/Merits/<file>.pdf.
-DEST_ROOT = "Divided Argument/SCOTUS Syncer"
+# Prefix prepended to the Merits/Orders/Review split. Empty means files land
+# directly in the Dropbox root the app can see. With an App-folder-scoped app
+# that root is /Apps/<app-name>/, so opinions land at e.g.
+# /Apps/SCOTUS Syncer/Merits/<file>.pdf. Set this to a path only if you want an
+# extra nesting layer inside that root.
+DEST_ROOT = ""
 
 FILENAME_CAP = 80  # total filename including [date AUTHOR].pdf
 
@@ -445,7 +447,10 @@ def dropbox_client():
 
 
 def upload(dbx, content, folder, filename):
-    path = f"/{folder}/{filename}"
+    # Build the path from non-empty segments so an empty DEST_ROOT doesn't
+    # leave a leading double slash (e.g. "//Merits/...").
+    segments = [seg for seg in folder.split("/") if seg] + [filename]
+    path = "/" + "/".join(segments)
     try:
         dbx.files_upload(content, path, mode=WriteMode.add, autorename=True)
         print(f"  uploaded -> {path}")
