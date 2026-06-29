@@ -7,16 +7,21 @@ on:
     - cron: "15 * * * *"
   workflow_dispatch:  # manual trigger button in the Actions tab
 
+# Only one sync at a time. Prevents two runs racing to push state.json.
+concurrency:
+  group: scotus-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # needed to commit state.json back
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -39,5 +44,11 @@ jobs:
             git config user.email "scotus-sync-bot@users.noreply.github.com"
             git add state.json
             git commit -m "Update state [skip ci]"
-            git push
+            # Retry against a moving remote: rebase our state commit on top of
+            # any new upstream and push again. Avoids non-fast-forward failures.
+            for i in 1 2 3; do
+              git push && break
+              echo "Push rejected (attempt $i); rebasing on origin/main and retrying."
+              git pull --rebase origin main
+            done
           fi
