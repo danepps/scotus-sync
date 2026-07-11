@@ -490,6 +490,69 @@ def remarkable_ensure_folders():
         subprocess.run(["rmapi", "mkdir", p], capture_output=True, text=True)
 
 
+def _pdf_content_box(doc, padding=12):
+    """
+    Document-wide union of per-page content bounding boxes (text, images,
+    line art), padded. One shared box keeps the zoom level constant across
+    pages. Returns None if no content box could be computed.
+    """
+    import fitz
+
+    union = None
+    for page in doc:
+        page_box = None
+        try:
+            for block in page.get_text("dict")["blocks"]:
+                r = fitz.Rect(block["bbox"])
+                if not r.is_empty:
+                    page_box = r if page_box is None else page_box | r
+            for drawing in page.get_drawings():
+                r = drawing["rect"]
+                if not r.is_empty:
+                    page_box = r if page_box is None else page_box | r
+        except Exception:
+            continue
+        if page_box is not None:
+            union = page_box if union is None else union | page_box
+    if union is None:
+        return None
+    union.x0 -= padding
+    union.y0 -= padding
+    union.x1 += padding
+    union.y1 += padding
+    return union
+
+
+def crop_pdf_for_tablet(content):
+    """
+    Tighten every page's cropbox to the document's content box so the
+    tablet opens it margin-free. Display-only: page content is untouched,
+    and Dropbox always receives the uncropped original. Returns the
+    original bytes on any failure.
+    """
+    try:
+        import fitz
+    except ImportError:
+        return content
+    try:
+        doc = fitz.open(stream=content, filetype="pdf")
+        box = _pdf_content_box(doc)
+        # An implausibly small box means detection failed; don't risk it.
+        if box is None or box.width < 200 or box.height < 200:
+            return content
+        for page in doc:
+            if page.rotation:
+                continue  # rotated pages: bbox coords wouldn't line up
+            try:
+                page.set_cropbox(box & page.mediabox)
+            except Exception:
+                continue
+        return doc.tobytes(garbage=3, deflate=True)
+    except Exception as e:
+        print(f"  warning: crop failed, uploading uncropped: {e}", file=sys.stderr)
+        return content
+
+
 def remarkable_upload(content, bucket, filename):
     """
     Upload a PDF to the tablet via rmapi. Returns True on success.
@@ -498,6 +561,7 @@ def remarkable_upload(content, bucket, filename):
     (date_modified re-serves clusters), so "already exists" counts as
     success rather than an error.
     """
+    content = crop_pdf_for_tablet(content)
     sub = REMARKABLE_SUBFOLDER[bucket]
     dest = f"{REMARKABLE_DEST_ROOT}/{sub}" if sub else REMARKABLE_DEST_ROOT
     with tempfile.TemporaryDirectory() as td:
