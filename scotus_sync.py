@@ -490,30 +490,46 @@ def remarkable_ensure_folders():
         subprocess.run(["rmapi", "mkdir", p], capture_output=True, text=True)
 
 
-def _pdf_content_box(doc, padding=12):
+def _pdf_content_box(doc, padding=12, dpi=36):
     """
-    Document-wide union of per-page content bounding boxes (text, images,
-    line art), padded. One shared box keeps the zoom level constant across
-    pages. Returns None if no content box could be computed.
+    Document-wide bounding box of visible ink, padded. Each page is
+    rendered at low resolution and scanned for non-white pixels — object
+    metadata (text/drawing bboxes) lies too often (invisible clip paths
+    and white fills extend to the page edges in slip opinions). One shared
+    box keeps the zoom level constant across pages. Returns None if no
+    content was found.
     """
     import fitz
 
+    # Map near-white (>=250) to 0xff so C-level find/rfind can locate ink.
+    table = bytes(0xFF if v >= 250 else 0x00 for v in range(256))
+    scale = 72.0 / dpi
     union = None
     for page in doc:
-        page_box = None
         try:
-            for block in page.get_text("dict")["blocks"]:
-                r = fitz.Rect(block["bbox"])
-                if not r.is_empty:
-                    page_box = r if page_box is None else page_box | r
-            for drawing in page.get_drawings():
-                r = drawing["rect"]
-                if not r.is_empty:
-                    page_box = r if page_box is None else page_box | r
+            pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
         except Exception:
             continue
-        if page_box is not None:
-            union = page_box if union is None else union | page_box
+        data = pix.samples.translate(table)
+        x0 = y0 = None
+        x1 = y1 = -1
+        for row_i in range(pix.height):
+            row = data[row_i * pix.stride : row_i * pix.stride + pix.width]
+            left = row.find(0)
+            if left == -1:
+                continue
+            right = row.rfind(0)
+            if y0 is None:
+                y0 = row_i
+            y1 = row_i
+            x0 = left if x0 is None else min(x0, left)
+            x1 = max(x1, right)
+        if y0 is None:
+            continue
+        # Pixel indices -> page points (page origin top-left, like pixmap).
+        r = fitz.Rect(x0 * scale, y0 * scale, (x1 + 1) * scale, (y1 + 1) * scale)
+        r += fitz.Rect(page.rect.x0, page.rect.y0, page.rect.x0, page.rect.y0)
+        union = r if union is None else union | r
     if union is None:
         return None
     union.x0 -= padding
