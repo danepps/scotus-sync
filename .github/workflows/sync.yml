@@ -17,6 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write  # needed to commit state.json back
+    env:
+      # Job-level so the step `if:` can test it — the secrets context isn't
+      # allowed in step conditions.
+      RMAPI_DEVICE_TOKEN: ${{ secrets.RMAPI_DEVICE_TOKEN }}
     steps:
       - uses: actions/checkout@v5
 
@@ -34,9 +38,7 @@ jobs:
       # the secret isn't set, in which case scotus_sync.py falls back to
       # Dropbox-only.
       - name: Install rmapi (reMarkable upload)
-        if: ${{ secrets.RMAPI_DEVICE_TOKEN != '' }}
-        env:
-          RMAPI_DEVICE_TOKEN: ${{ secrets.RMAPI_DEVICE_TOKEN }}
+        if: ${{ env.RMAPI_DEVICE_TOKEN != '' }}
         run: |
           curl -sL https://github.com/ddvk/rmapi/releases/download/v0.0.34/rmapi-linux-amd64.tar.gz | tar xz
           sudo mv rmapi /usr/local/bin/rmapi
