@@ -84,6 +84,33 @@ id. Set `last_seen_cluster_id` to one less than that id.
 
 To trigger the first run manually: **Actions -> SCOTUS Sync -> Run workflow**.
 
+## reMarkable delivery (optional)
+
+If the `RMAPI_DEVICE_TOKEN` repo secret is set, each synced PDF is also
+pushed to the reMarkable cloud via [rmapi](https://github.com/ddvk/rmapi)
+(ddvk fork, pinned in the workflow):
+
+```
+Divided Argument/
+  Opinions/           merits opinions
+    Orders/           orders-list opinions
+    Review/           ambiguous items (mirror of Dropbox Review/)
+```
+
+To (re)create the token: get a one-time code from
+https://my.remarkable.com/device/desktop/connect, run
+`uvx remarkable-mcp --register <code>`, and set the printed `devicetoken`
+JWT (just the token string, not the JSON wrapper) as the secret:
+
+```sh
+gh secret set RMAPI_DEVICE_TOKEN --repo danepps/scotus-sync
+```
+
+Tablet delivery is best-effort: failures are logged (`rm_error` in the run
+summary) but never block the Dropbox upload or state advance. A name
+collision on the tablet counts as already-delivered and is skipped, so
+re-served clusters don't duplicate. Unset the secret to disable.
+
 ## Operations
 
 - The cron runs at :15 past each hour. Adjust in `.github/workflows/sync.yml`.

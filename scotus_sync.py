@@ -13,7 +13,10 @@ repo by the GitHub Actions workflow.
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -459,6 +462,71 @@ def upload(dbx, content, folder, filename):
         raise
 
 
+# ---- reMarkable -----------------------------------------------------------
+
+# Merits opinions land at the root of this folder on the tablet; orders-list
+# and review items go in subfolders. Uploads run only when the rmapi binary
+# is on PATH and configured (the workflow installs it and writes its config
+# from the RMAPI_DEVICE_TOKEN secret); otherwise the Dropbox pipeline runs
+# alone, so local runs without rmapi behave exactly as before.
+REMARKABLE_DEST_ROOT = "Divided Argument/Opinions"
+REMARKABLE_SUBFOLDER = {"merits": "", "orders": "Orders", "review": "Review"}
+
+
+def remarkable_enabled():
+    return shutil.which("rmapi") is not None
+
+
+def remarkable_ensure_folders():
+    """Create the destination folder tree; existing folders fail harmlessly."""
+    parts = REMARKABLE_DEST_ROOT.split("/")
+    paths = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+    paths += [
+        f"{REMARKABLE_DEST_ROOT}/{sub}"
+        for sub in REMARKABLE_SUBFOLDER.values()
+        if sub
+    ]
+    for p in paths:
+        subprocess.run(["rmapi", "mkdir", p], capture_output=True, text=True)
+
+
+def remarkable_upload(content, bucket, filename):
+    """
+    Upload a PDF to the tablet via rmapi. Returns True on success.
+
+    A name collision means a prior run already delivered this document
+    (date_modified re-serves clusters), so "already exists" counts as
+    success rather than an error.
+    """
+    sub = REMARKABLE_SUBFOLDER[bucket]
+    dest = f"{REMARKABLE_DEST_ROOT}/{sub}" if sub else REMARKABLE_DEST_ROOT
+    with tempfile.TemporaryDirectory() as td:
+        local = Path(td) / filename
+        local.write_bytes(content)
+        try:
+            r = subprocess.run(
+                ["rmapi", "put", str(local), dest],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"  ERROR: rmapi put timed out for {filename}", file=sys.stderr)
+            return False
+    if r.returncode == 0:
+        print(f"  uploaded -> reMarkable:{dest}/{filename}")
+        return True
+    output = (r.stdout or "") + (r.stderr or "")
+    if "already exists" in output.lower():
+        print(f"  reMarkable: {filename} already on device, skipped")
+        return True
+    print(
+        f"  ERROR uploading to reMarkable {dest}/{filename}: {output.strip()}",
+        file=sys.stderr,
+    )
+    return False
+
+
 # ---- Main -----------------------------------------------------------------
 
 
@@ -483,8 +551,15 @@ def main():
         print(f"Dropbox auth failed: {e}", file=sys.stderr)
         sys.exit(1)
 
+    rm_on = remarkable_enabled()
+    if rm_on:
+        remarkable_ensure_folders()
+        print(f"reMarkable upload enabled -> {REMARKABLE_DEST_ROOT}")
+    else:
+        print("reMarkable upload disabled (rmapi not found)")
+
     new_max_modified = last_modified
-    count = {"merits": 0, "orders": 0, "review": 0, "skip": 0, "error": 0}
+    count = {"merits": 0, "orders": 0, "review": 0, "skip": 0, "error": 0, "rm_error": 0}
     author_cache = {}  # Caches People API lookups across all clusters in this run.
 
     for cluster in fetch_new_clusters(cl, last_modified):
@@ -517,6 +592,10 @@ def main():
                 }[bucket]
                 upload(dbx, pdf, f"{DEST_ROOT}/{folder}", fname)
                 count[bucket] += 1
+                # Tablet delivery is best-effort: a failure logs and counts
+                # but never blocks the Dropbox pipeline or state advance.
+                if rm_on and not remarkable_upload(pdf, bucket, fname):
+                    count["rm_error"] += 1
         except AuthError:
             # Dropbox auth gone bad mid-run -- bail; not recoverable.
             raise
