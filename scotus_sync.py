@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -105,14 +106,28 @@ def save_state(state):
 # ---- CourtListener --------------------------------------------------------
 
 
+class _CourtListenerAuth(requests.auth.AuthBase):
+    """Attach the CL token only to HTTPS requests for the CL API host.
+
+    The same session also fetches URLs taken from API responses (opinion PDFs
+    on supremecourt.gov, storage.courtlistener.com, pagination links), so a
+    session-wide Authorization header would hand the token to those hosts.
+    """
+
+    def __init__(self, token):
+        self.token = token
+
+    def __call__(self, r):
+        u = urllib.parse.urlsplit(r.url)
+        if u.scheme == "https" and u.hostname == "www.courtlistener.com":
+            r.headers["Authorization"] = f"Token {self.token}"
+        return r
+
+
 def cl_session(token):
     s = requests.Session()
-    s.headers.update(
-        {
-            "Authorization": f"Token {token}",
-            "User-Agent": USER_AGENT,
-        }
-    )
+    s.headers.update({"User-Agent": USER_AGENT})
+    s.auth = _CourtListenerAuth(token)
     # Retry on transient failures: connection errors, read timeouts, 5xx,
     # and 429 rate-limit responses. backoff_factor=2 means waits of
     # 2s, 4s, 8s between retries.
