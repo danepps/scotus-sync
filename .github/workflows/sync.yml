@@ -53,9 +53,14 @@ jobs:
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
           DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          PYTHONUNBUFFERED: "1"  # log lines appear as they happen
         run: python scotus_sync.py
 
+      # Runs even if the sync failed or was cancelled: the script checkpoints
+      # state.json as it goes, so a partial run's progress is kept and the
+      # next run resumes from there instead of starting over.
       - name: Commit state changes
+        if: ${{ always() }}
         run: |
           if [[ -n "$(git status --porcelain state.json)" ]]; then
             git config user.name "scotus-sync-bot"
