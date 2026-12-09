@@ -52,6 +52,8 @@ LEAD_OPINION_TYPES = {
     "025plurality",
     "080onthemerits",
 }
+# Fields of an opinion record that this script actually reads.
+SUB_OPINION_FIELDS = "id,type,download_url,author,author_str,joined_by_str"
 PER_CURIAM_TYPE = "090onthemerits"  # in practice CL uses 010combined + author=null
 
 # Justice abbreviations (Dan's preferred scheme).
@@ -152,10 +154,13 @@ def fetch_new_clusters(session, last_seen_modified):
     Yield SCOTUS opinion clusters modified since last_seen_modified, with
     sub_opinions and the docket expanded inline.
 
-    v4 supports deep pagination only when ordered by id, date_modified, or
-    date_created. We use date_modified so we pick up any cluster that has
-    been updated (e.g. backfilled author info) since last run, with id as
-    tie-breaker for stable ordering.
+    v4 supports deep (cursor) pagination only when ordered by exactly one of
+    id, date_modified, or date_created. We use date_modified so we pick up
+    any cluster that has been updated (e.g. backfilled author info) since
+    last run. Do NOT add a tie-breaker such as "date_modified,id": a compound
+    ordering silently falls back to page-number pagination, which 404s past
+    page 100 and gets slower with every page, so a large backlog (e.g. a
+    CourtListener bulk re-save of SCOTUS clusters) can never be drained.
 
     The court filter on the clusters endpoint goes through the docket:
     docket__court=scotus.
@@ -166,7 +171,7 @@ def fetch_new_clusters(session, last_seen_modified):
     url = f"{CL_BASE}/clusters/"
     params = {
         "docket__court": SCOTUS_COURT_ID,
-        "order_by": "date_modified,id",
+        "order_by": "date_modified",
     }
     if last_seen_modified:
         params["date_modified__gt"] = last_seen_modified
@@ -178,7 +183,13 @@ def fetch_new_clusters(session, last_seen_modified):
             cluster["sub_opinions"] = _expand_sub_opinions(
                 session, cluster.get("sub_opinions", [])
             )
-            cluster["_docket"] = _fetch_docket(session, cluster.get("docket"))
+            # The docket only matters for routing clusters that have a PDF;
+            # classify() skips the rest before looking at it.
+            cluster["_docket"] = (
+                _fetch_docket(session, cluster.get("docket"))
+                if _has_any_pdf(cluster)
+                else {}
+            )
             yield cluster
         url = data.get("next")
         params = None  # `next` URL already has all params baked in
@@ -194,7 +205,9 @@ def _expand_sub_opinions(session, sub_opinion_urls):
         if not isinstance(url, str) or not url.startswith("http"):
             continue
         try:
-            r = session.get(url, timeout=60)
+            # Only the fields we read; the full record carries the opinion
+            # text in several formats and is slow to serve.
+            r = session.get(url, params={"fields": SUB_OPINION_FIELDS}, timeout=60)
             r.raise_for_status()
             expanded.append(r.json())
         except requests.RequestException as e:
@@ -657,6 +670,17 @@ def main():
     count = {"merits": 0, "orders": 0, "review": 0, "skip": 0, "error": 0, "rm_error": 0}
     author_cache = {}  # Caches People API lookups across all clusters in this run.
 
+    def checkpoint():
+        # Written after every cluster, not just at the end: a run that dies
+        # partway (CourtListener timeout, job time limit) keeps its progress,
+        # and the workflow commits state.json even when this script fails.
+        if new_max_modified and new_max_modified != state.get("last_seen_date_modified"):
+            state["last_seen_date_modified"] = new_max_modified
+            state["last_run"] = datetime.now(timezone.utc).isoformat()
+            # Drop the old field if present.
+            state.pop("last_seen_cluster_id", None)
+            save_state(state)
+
     for cluster in fetch_new_clusters(cl, last_modified):
         cid = cluster["id"]
         modified = cluster.get("date_modified")
@@ -702,13 +726,9 @@ def main():
 
         if modified and (new_max_modified is None or modified > new_max_modified):
             new_max_modified = modified
+        checkpoint()
 
     if new_max_modified and new_max_modified != last_modified:
-        state["last_seen_date_modified"] = new_max_modified
-        state["last_run"] = datetime.now(timezone.utc).isoformat()
-        # Drop the old field if present.
-        state.pop("last_seen_cluster_id", None)
-        save_state(state)
         print(f"Advanced state to {new_max_modified}")
 
     print(f"Summary: {count}")
