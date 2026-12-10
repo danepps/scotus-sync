@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import dropbox
@@ -39,6 +39,13 @@ USER_AGENT = "scotus-sync (personal podcast prep tool)"
 # /Apps/SCOTUS Syncer/Merits/<file>.pdf. Set this to a path only if you want an
 # extra nesting layer inside that root.
 DEST_ROOT = ""
+
+# Only clusters filed within this many days are synced. CourtListener
+# periodically re-saves old SCOTUS clusters in bulk, which bumps their
+# date_modified; without this window every such re-save re-walks thousands of
+# clusters and re-uploads old opinions. The cost: a correction to an opinion
+# filed longer ago than this is no longer picked up.
+FILED_WITHIN_DAYS = 90
 
 FILENAME_CAP = 80  # total filename including [date AUTHOR].pdf
 
@@ -175,6 +182,9 @@ def fetch_new_clusters(session, last_seen_modified):
     }
     if last_seen_modified:
         params["date_modified__gt"] = last_seen_modified
+    if FILED_WITHIN_DAYS:
+        cutoff = datetime.now(timezone.utc).date() - timedelta(days=FILED_WITHIN_DAYS)
+        params["date_filed__gte"] = cutoff.isoformat()
     while url:
         r = session.get(url, params=params if "?" not in url else None, timeout=120)
         r.raise_for_status()
