@@ -21,6 +21,12 @@ named after your Dropbox app, not set in code). To nest the split inside an
 extra subfolder, set `DEST_ROOT` in `scotus_sync.py` to a path like
 `"SCOTUS Syncer"`.
 
+Only opinions filed in the last 90 days are synced (`FILED_WITHIN_DAYS` in
+`scotus_sync.py`). CourtListener sometimes re-saves old SCOTUS clusters in
+bulk; without the window those re-saves re-upload old opinions and can tie up
+the sync for days. Set it to `0` (e.g. for a one-time backfill) to sync
+everything modified since the last run.
+
 Filenames follow `Case Name [YYYY-MM-DD AUTHOR].pdf`, capped at 80 chars,
 with rule-based abbreviation for long names. Authors use Dan's scheme:
 `CJR, CT, SAA, SS, EK, NMG, BK, ACB, KBJ`, plus `PC` for per curiam.
