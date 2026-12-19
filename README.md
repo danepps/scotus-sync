@@ -22,10 +22,16 @@ extra subfolder, set `DEST_ROOT` in `scotus_sync.py` to a path like
 `"SCOTUS Syncer"`.
 
 Only opinions filed in the last 90 days are synced (`FILED_WITHIN_DAYS` in
-`scotus_sync.py`). CourtListener sometimes re-saves old SCOTUS clusters in
-bulk; without the window those re-saves re-upload old opinions and can tie up
-the sync for days. Set it to `0` (e.g. for a one-time backfill) to sync
-everything modified since the last run.
+`scotus_sync.py`). Set it to `0` (e.g. for a one-time backfill) to sync
+every SCOTUS opinion created since the last run.
+
+The sync walks CourtListener's opinions list (20 per request, ordered by
+`date_created`) and fetches a cluster only when one of its opinions has a
+PDF. Most SCOTUS records are orders-list stubs without one, and
+CourtListener's bulk re-saves change `date_modified`, not `date_created`, so
+neither sends the sync through hundreds of clusters any more. (Until Dec 2026
+it walked clusters by `date_modified`; a re-save backlog then ran for hours
+per run.)
 
 Filenames follow `Case Name [YYYY-MM-DD AUTHOR].pdf`, capped at 80 chars,
 with rule-based abbreviation for long names. Authors use Dan's scheme:
@@ -77,16 +83,13 @@ refresh token. Save it for the next step.
 
 ### 5. First run (backfill)
 
-The script's state file starts at `last_seen_cluster_id: 0`, which means
-the first run will backfill the entire CourtListener SCOTUS history. That's
-a lot -- decades of opinions.
+With no `state.json`, the first run syncs every SCOTUS opinion created
+within the `FILED_WITHIN_DAYS` window. To start from a given moment instead,
+create `state.json` with an ISO timestamp:
 
-If you only want the **current term**, look up the lowest cluster id from
-this term on CourtListener and put it in `state.json` before pushing. A
-quick way: visit
-https://www.courtlistener.com/?type=o&court=scotus&order_by=dateFiled+asc&filed_after=10%2F01%2F2025
-and inspect the first result's URL -- the `/opinion/<id>/` is the cluster
-id. Set `last_seen_cluster_id` to one less than that id.
+```json
+{"last_seen_opinion_created": "2026-10-01T00:00:00-07:00"}
+```
 
 To trigger the first run manually: **Actions -> SCOTUS Sync -> Run workflow**.
 
@@ -119,9 +122,15 @@ re-served clusters don't duplicate. Unset the secret to disable.
 
 ## Operations
 
-- The cron runs at :15 past each hour. Adjust in `.github/workflows/sync.yml`.
-- State (`state.json`) is committed back to the repo by the workflow after
-  each successful run, so progress is persistent across runs.
+- The cron runs at :15 past each hour (GitHub drops many scheduled runs, so
+  in practice it fires a few times a day). Adjust in
+  `.github/workflows/sync.yml`.
+- Each run stops itself after 12 minutes (`RUN_BUDGET_MINUTES` in the
+  workflow), and the job is hard-capped at 20, so a backlog drains over
+  several short runs instead of one long one.
+- State (`state.json`, key `last_seen_opinion_created`) is saved after every
+  opinion and committed back to the repo by the workflow after each run,
+  including failed or timed-out ones, so progress is persistent across runs.
 - If a run fails partway through, state stays at the last successful upload
   -- the next run retries from there.
 - Items routed to `Review/` are ones the classifier wasn't confident about.

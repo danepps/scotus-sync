@@ -15,6 +15,11 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    # Hard ceiling on the whole job. Without it a slow CourtListener backlog
+    # ran for hours (one Dec 2026 run hit GitHub's 6-hour limit). The script
+    # stops itself well before this (RUN_BUDGET_MINUTES) and the sync step has
+    # its own timeout, so the commit step below still gets to save progress.
+    timeout-minutes: 20
     permissions:
       contents: write  # needed to commit state.json back
     env:
@@ -48,7 +53,12 @@ jobs:
           chmod 600 ~/.rmapi
 
       - name: Run sync
+        # Backstop for a request that hangs past the script's own budget.
+        # A step timeout fails just this step, so the always() commit step
+        # below still runs and keeps the checkpointed state.
+        timeout-minutes: 14
         env:
+          RUN_BUDGET_MINUTES: "12"  # script stops cleanly after this; next run resumes
           COURTLISTENER_TOKEN: ${{ secrets.COURTLISTENER_TOKEN }}
           DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
           DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}

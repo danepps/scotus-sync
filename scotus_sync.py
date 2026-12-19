@@ -1,13 +1,14 @@
 """
 SCOTUS opinion sync: CourtListener -> Dropbox.
 
-Pulls new SCOTUS opinion clusters from CourtListener since the last run,
-downloads the combined PDF, renames per convention, and uploads to Dropbox.
+Finds SCOTUS opinions CourtListener has added since the last run, downloads
+each new cluster's combined PDF, renames it per convention, and uploads it to
+Dropbox (and optionally the reMarkable).
 
 Routes to /Merits, /Orders, or /Review based on procedural posture.
 
-State is tracked in state.json (last_seen_cluster_id), committed back to the
-repo by the GitHub Actions workflow.
+State is tracked in state.json (last_seen_opinion_created), committed back to
+the repo by the GitHub Actions workflow.
 """
 
 import json
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -48,6 +50,11 @@ DEST_ROOT = ""
 FILED_WITHIN_DAYS = 90
 
 FILENAME_CAP = 80  # total filename including [date AUTHOR].pdf
+
+# Stop cleanly after this many minutes (0 = no limit). State is checkpointed
+# after every item, so a big backlog drains over several short runs instead
+# of one run that eats hours of Actions time. The workflow sets this via env.
+RUN_BUDGET_MINUTES = float(os.environ.get("RUN_BUDGET_MINUTES") or 0)
 
 # CourtListener `type` values for opinions we care about (lead writings).
 # Concurrences/dissents are part of the same cluster and ride along in the
@@ -156,53 +163,100 @@ def cl_session(token):
     return s
 
 
-def fetch_new_clusters(session, last_seen_modified):
+# Fields of a cluster record that this script reads (the full record carries
+# syllabus, headmatter and other text we never use).
+CLUSTER_FIELDS = (
+    "id,case_name,case_name_short,date_filed,docket,sub_opinions,"
+    "nature_of_suit,precedential_status,filepath_pdf_harvard"
+)
+# Fields of an opinion record needed to decide whether its cluster is worth
+# fetching at all.
+OPINION_SCAN_FIELDS = "id,cluster_id,download_url,date_created"
+
+
+def fetch_new_clusters(session, last_seen_created):
     """
-    Yield SCOTUS opinion clusters modified since last_seen_modified, with
-    sub_opinions and the docket expanded inline.
+    Yield (cluster_or_None, opinion_date_created) for every SCOTUS opinion
+    created since last_seen_created, oldest first.
+
+    Why opinions and not clusters: most SCOTUS clusters CourtListener holds
+    are orders-list stubs with no PDF. Walking clusters meant one extra
+    request per cluster just to learn that, and a CourtListener bulk re-save
+    (which bumps date_modified) sent the sync through hundreds of them for
+    hours. Listing opinions returns 20 per request with download_url inline,
+    so a cluster is fetched only when one of its opinions has a PDF. And we
+    key on date_created, which a re-save does not change.
+
+    The cluster is None when the opinion has no PDF or its cluster was
+    already handled earlier in this run (a cluster's lead opinion, dissents
+    and concurrences are separate opinion records). Yielding those anyway lets
+    the caller advance and checkpoint its cursor.
 
     v4 supports deep (cursor) pagination only when ordered by exactly one of
-    id, date_modified, or date_created. We use date_modified so we pick up
-    any cluster that has been updated (e.g. backfilled author info) since
-    last run. Do NOT add a tie-breaker such as "date_modified,id": a compound
-    ordering silently falls back to page-number pagination, which 404s past
-    page 100 and gets slower with every page, so a large backlog (e.g. a
-    CourtListener bulk re-save of SCOTUS clusters) can never be drained.
-
-    The court filter on the clusters endpoint goes through the docket:
-    docket__court=scotus.
-
-    Clusters return sub_opinions and docket as URL strings; we fetch each
-    so that classify() and downstream functions have full objects.
+    id, date_modified, or date_created. Do NOT add a tie-breaker such as
+    "date_created,id": a compound ordering silently falls back to page-number
+    pagination, which 404s past page 100, so a large backlog could never be
+    drained.
     """
-    url = f"{CL_BASE}/clusters/"
+    url = f"{CL_BASE}/opinions/"
     params = {
-        "docket__court": SCOTUS_COURT_ID,
-        "order_by": "date_modified",
+        "cluster__docket__court": SCOTUS_COURT_ID,
+        "order_by": "date_created",
+        "fields": OPINION_SCAN_FIELDS,
     }
-    if last_seen_modified:
-        params["date_modified__gt"] = last_seen_modified
+    if last_seen_created:
+        params["date_created__gt"] = last_seen_created
     if FILED_WITHIN_DAYS:
         cutoff = datetime.now(timezone.utc).date() - timedelta(days=FILED_WITHIN_DAYS)
-        params["date_filed__gte"] = cutoff.isoformat()
+        params["cluster__date_filed__gte"] = cutoff.isoformat()
+    seen = set()
     while url:
         r = session.get(url, params=params if "?" not in url else None, timeout=120)
         r.raise_for_status()
         data = r.json()
-        for cluster in data["results"]:
-            cluster["sub_opinions"] = _expand_sub_opinions(
-                session, cluster.get("sub_opinions", [])
-            )
-            # The docket only matters for routing clusters that have a PDF;
-            # classify() skips the rest before looking at it.
-            cluster["_docket"] = (
-                _fetch_docket(session, cluster.get("docket"))
-                if _has_any_pdf(cluster)
-                else {}
-            )
-            yield cluster
+        for op in data["results"]:
+            created = op.get("date_created")
+            cid = op.get("cluster_id")
+            if not op.get("download_url") or cid is None or cid in seen:
+                yield None, created
+                continue
+            seen.add(cid)
+            try:
+                cluster = _fetch_cluster(session, cid)
+            except requests.RequestException as e:
+                # The session already retried. Skip it rather than die here
+                # and retry the same opinion forever on every later run.
+                print(f"  failed to fetch cluster {cid}: {e}", file=sys.stderr)
+                cluster = None
+            yield cluster, created
         url = data.get("next")
         params = None  # `next` URL already has all params baked in
+
+
+def _fetch_cluster(session, cluster_id):
+    """Fetch one cluster with its sub_opinions and docket expanded inline."""
+    r = session.get(
+        f"{CL_BASE}/clusters/{cluster_id}/",
+        params={"fields": CLUSTER_FIELDS},
+        timeout=60,
+    )
+    r.raise_for_status()
+    cluster = r.json()
+    cluster["sub_opinions"] = _expand_sub_opinions(
+        session, cluster.get("sub_opinions", [])
+    )
+    docket = _fetch_docket(session, cluster.get("docket"))
+    # Guard: if CourtListener ever stopped honoring the cluster__docket__court
+    # filter it would silently return every court's opinions. Fail loudly
+    # instead of uploading them.
+    court = str(docket.get("court_id") or docket.get("court") or "")
+    if docket and SCOTUS_COURT_ID not in court:
+        raise RuntimeError(
+            f"cluster {cluster_id} is not a SCOTUS cluster (court={court!r}); "
+            "the opinions court filter may have stopped working"
+        )
+    cluster["_docket"] = docket
+    return cluster
 
 
 def _expand_sub_opinions(session, sub_opinion_urls):
@@ -655,9 +709,14 @@ def main():
         sys.exit(1)
 
     state = load_state()
-    # New-style state uses ISO date_modified; old-style had cluster id.
-    last_modified = state.get("last_seen_date_modified")
-    print(f"Last seen date_modified: {last_modified or '(none, full backfill)'}")
+    # The cursor is the date_created of the last opinion handled. State from
+    # before the switch to opinions only has the cluster date_modified cursor;
+    # start from that, which is close enough (opinions created before it were
+    # already synced when their cluster was).
+    last_created = state.get("last_seen_opinion_created") or state.get(
+        "last_seen_date_modified"
+    )
+    print(f"Last seen opinion date_created: {last_created or '(none, full backfill)'}")
 
     cl = cl_session(token)
     dbx = dropbox_client()
@@ -676,72 +735,95 @@ def main():
     else:
         print("reMarkable upload disabled (rmapi not found)")
 
-    new_max_modified = last_modified
+    new_max_created = last_created
     count = {"merits": 0, "orders": 0, "review": 0, "skip": 0, "error": 0, "rm_error": 0}
+    no_pdf = 0  # opinions passed over without fetching their cluster
     author_cache = {}  # Caches People API lookups across all clusters in this run.
+    started = time.monotonic()
+    out_of_time = False
 
     def checkpoint():
-        # Written after every cluster, not just at the end: a run that dies
+        # Written after every opinion, not just at the end: a run that dies
         # partway (CourtListener timeout, job time limit) keeps its progress,
         # and the workflow commits state.json even when this script fails.
-        if new_max_modified and new_max_modified != state.get("last_seen_date_modified"):
-            state["last_seen_date_modified"] = new_max_modified
+        if new_max_created and new_max_created != state.get("last_seen_opinion_created"):
+            state["last_seen_opinion_created"] = new_max_created
             state["last_run"] = datetime.now(timezone.utc).isoformat()
-            # Drop the old field if present.
+            # Drop the superseded cursors if present.
+            state.pop("last_seen_date_modified", None)
             state.pop("last_seen_cluster_id", None)
             save_state(state)
 
-    for cluster in fetch_new_clusters(cl, last_modified):
-        cid = cluster["id"]
-        modified = cluster.get("date_modified")
-        case = cluster.get("case_name", "?")
-        bucket = classify(cluster)
+    for cluster, created in fetch_new_clusters(cl, last_created):
+        if cluster is None:
+            no_pdf += 1
+        else:
+            process_cluster(cluster, cl, dbx, rm_on, count, author_cache)
 
-        # Debug: show what the classifier saw, so we can tune routing rules.
-        opinion_types = sorted(
-            {sub.get("type") for sub in cluster.get("sub_opinions", []) if sub}
-        )
-        print(
-            f"[{cid}] {case} -> {bucket} "
-            f"(precedential={cluster.get('precedential_status')!r}, "
-            f"nature={cluster.get('nature_of_suit')!r}, "
-            f"types={opinion_types})"
-        )
-
-        try:
-            if bucket == "skip":
-                count["skip"] += 1
-            else:
-                pdf = download_pdf(cl, cluster)
-                fname = build_filename(cluster, session=cl, author_cache=author_cache)
-                folder = {
-                    "merits": "Merits",
-                    "orders": "Orders",
-                    "review": "Review",
-                }[bucket]
-                upload(dbx, pdf, f"{DEST_ROOT}/{folder}", fname)
-                count[bucket] += 1
-                # Tablet delivery is best-effort: a failure logs and counts
-                # but never blocks the Dropbox pipeline or state advance.
-                if rm_on and not remarkable_upload(pdf, bucket, fname):
-                    count["rm_error"] += 1
-        except AuthError:
-            # Dropbox auth gone bad mid-run -- bail; not recoverable.
-            raise
-        except Exception as e:
-            # Per-item failure (404 from supremecourt.gov, transient network,
-            # malformed metadata, etc.). Log, advance state past it, keep going.
-            print(f"  failed: {e}", file=sys.stderr)
-            count["error"] += 1
-
-        if modified and (new_max_modified is None or modified > new_max_modified):
-            new_max_modified = modified
+        # Opinions arrive in date_created order, so the cursor only moves
+        # forward; the comparison guards against a missing timestamp.
+        if created and (new_max_created is None or created > new_max_created):
+            new_max_created = created
         checkpoint()
 
-    if new_max_modified and new_max_modified != last_modified:
-        print(f"Advanced state to {new_max_modified}")
+        if RUN_BUDGET_MINUTES and time.monotonic() - started > RUN_BUDGET_MINUTES * 60:
+            out_of_time = True
+            break
 
-    print(f"Summary: {count}")
+    if new_max_created and new_max_created != last_created:
+        print(f"Advanced state to {new_max_created}")
+    if out_of_time:
+        print(
+            f"Stopped after the {RUN_BUDGET_MINUTES:g}-minute run budget; "
+            "the next run picks up from the saved state."
+        )
+
+    print(f"Summary: {count}, opinions without a PDF passed over: {no_pdf}")
+
+
+def process_cluster(cluster, cl, dbx, rm_on, count, author_cache):
+    """Classify one cluster and deliver its PDF. Per-item failures are logged
+    and counted, never raised, so the run moves on to the next item."""
+    cid = cluster["id"]
+    case = cluster.get("case_name", "?")
+    bucket = classify(cluster)
+
+    # Debug: show what the classifier saw, so we can tune routing rules.
+    opinion_types = sorted(
+        {sub.get("type") for sub in cluster.get("sub_opinions", []) if sub}
+    )
+    print(
+        f"[{cid}] {case} -> {bucket} "
+        f"(precedential={cluster.get('precedential_status')!r}, "
+        f"nature={cluster.get('nature_of_suit')!r}, "
+        f"types={opinion_types})"
+    )
+
+    try:
+        if bucket == "skip":
+            count["skip"] += 1
+            return
+        pdf = download_pdf(cl, cluster)
+        fname = build_filename(cluster, session=cl, author_cache=author_cache)
+        folder = {
+            "merits": "Merits",
+            "orders": "Orders",
+            "review": "Review",
+        }[bucket]
+        upload(dbx, pdf, f"{DEST_ROOT}/{folder}", fname)
+        count[bucket] += 1
+        # Tablet delivery is best-effort: a failure logs and counts
+        # but never blocks the Dropbox pipeline or state advance.
+        if rm_on and not remarkable_upload(pdf, bucket, fname):
+            count["rm_error"] += 1
+    except AuthError:
+        # Dropbox auth gone bad mid-run -- bail; not recoverable.
+        raise
+    except Exception as e:
+        # Per-item failure (404 from supremecourt.gov, transient network,
+        # malformed metadata, etc.). Log, advance state past it, keep going.
+        print(f"  failed: {e}", file=sys.stderr)
+        count["error"] += 1
 
 
 if __name__ == "__main__":
